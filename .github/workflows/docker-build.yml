@@ -9,6 +9,11 @@ on:
     branches:
       - master
       - main
+  workflow_call:
+    inputs:
+      release_type:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       release_type:
@@ -19,20 +24,21 @@ on:
         options:
           - latest
           - nightly
-          - beta
           - custom
       custom_version:
-        description: 'Custom version tag (only used if release_type is "custom", e.g., v2.3.0-beta2)'
+        description: 'Custom version tag (only used if release_type is "custom", e.g., v2.5.0-beta)'
         required: false
         default: ''
 
 env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: riddix/orcaslicer
+  IMAGE: ghcr.io/riddix/orcaslicer
 
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    # An older build must not finish last and overwrite a newer image
+    concurrency:
+      group: docker-build-${{ github.ref }}-${{ inputs.release_type || 'latest' }}-${{ inputs.custom_version }}
     permissions:
       contents: write
       packages: write
@@ -42,141 +48,101 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Get OrcaSlicer version
-        id: orca_version
+        id: orca
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TYPE: ${{ inputs.release_type || 'latest' }}
+          CUSTOM_VERSION: ${{ github.event.inputs.custom_version }}
         run: |
-          RELEASE_TYPE="${{ github.event.inputs.release_type || 'latest' }}"
-          CUSTOM_VERSION="${{ github.event.inputs.custom_version }}"
-          
-          echo "Release type: ${RELEASE_TYPE}"
-          
-          if [ "$RELEASE_TYPE" = "custom" ] && [ -n "$CUSTOM_VERSION" ]; then
-            # Custom version specified
-            VERSION="$CUSTOM_VERSION"
-            RELEASE_DATA=$(curl -sX GET "https://api.github.com/repos/OrcaSlicer/OrcaSlicer/releases/tags/${VERSION}")
-            IS_PRERELEASE=$(echo "$RELEASE_DATA" | jq -r '.prerelease')
-          elif [ "$RELEASE_TYPE" = "nightly" ]; then
-            # Get latest pre-release (nightly)
-            RELEASE_DATA=$(curl -sX GET "https://api.github.com/repos/OrcaSlicer/OrcaSlicer/releases" | jq -r '[.[] | select(.prerelease == true and (.tag_name | test("nightly|Nightly"; "i")))] | first')
-            if [ "$RELEASE_DATA" = "null" ] || [ -z "$RELEASE_DATA" ]; then
-              # Fallback: get any prerelease
-              RELEASE_DATA=$(curl -sX GET "https://api.github.com/repos/OrcaSlicer/OrcaSlicer/releases" | jq -r '[.[] | select(.prerelease == true)] | first')
-            fi
-            VERSION=$(echo "$RELEASE_DATA" | jq -r '.tag_name')
-            IS_PRERELEASE="true"
-          elif [ "$RELEASE_TYPE" = "beta" ]; then
-            # Get latest beta release
-            RELEASE_DATA=$(curl -sX GET "https://api.github.com/repos/OrcaSlicer/OrcaSlicer/releases" | jq -r '[.[] | select(.prerelease == true and (.tag_name | test("beta|Beta|alpha|Alpha"; "i")))] | first')
-            VERSION=$(echo "$RELEASE_DATA" | jq -r '.tag_name')
-            IS_PRERELEASE="true"
-          else
-            # Get latest stable release
-            RELEASE_DATA=$(curl -sX GET "https://api.github.com/repos/OrcaSlicer/OrcaSlicer/releases/latest")
-            VERSION=$(echo "$RELEASE_DATA" | jq -r '.tag_name')
-            IS_PRERELEASE="false"
+          case "$RELEASE_TYPE" in
+            latest) VERSION=$(gh release view -R OrcaSlicer/OrcaSlicer --json tagName -q .tagName) ;;
+            nightly) VERSION=nightly-builds ;;
+            custom) VERSION="${CUSTOM_VERSION:?custom_version is empty}" ;;
+          esac
+
+          # A custom build only gets its version tag, it must not move latest or nightly
+          TAGS="${IMAGE}:${VERSION}"
+          if [ "$RELEASE_TYPE" != "custom" ]; then
+            TAGS="${TAGS},${IMAGE}:${RELEASE_TYPE}"
           fi
-          
-          echo "OrcaSlicer version: ${VERSION}"
-          echo "Is prerelease: ${IS_PRERELEASE}"
-          
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
-          echo "release_type=${RELEASE_TYPE}" >> $GITHUB_OUTPUT
-          echo "is_prerelease=${IS_PRERELEASE}" >> $GITHUB_OUTPUT
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+          {
+            echo "version=${VERSION}"
+            echo "release_type=${RELEASE_TYPE}"
+            echo "tags=${TAGS}"
+            echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - name: Build Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          load: true
+          tags: ${{ steps.orca.outputs.tags }}
+          build-args: |
+            BUILD_DATE=${{ steps.orca.outputs.build_date }}
+            VERSION=${{ steps.orca.outputs.version }}
+            ORCASLICER_VERSION=${{ steps.orca.outputs.version }}
+          secrets: |
+            github_token=${{ github.token }}
+
+      # OrcaSlicer 2.5 crashes in about 1 of 50 first starts, so one failed run does not count
+      - name: Check that OrcaSlicer starts
+        env:
+          TAGS: ${{ steps.orca.outputs.tags }}
+        run: bash tests/smoke.sh "${TAGS%%,*}" || bash tests/smoke.sh "${TAGS%%,*}"
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Generate Docker tags
-        id: tags
-        run: |
-          VERSION="${{ steps.orca_version.outputs.version }}"
-          RELEASE_TYPE="${{ steps.orca_version.outputs.release_type }}"
-          IS_PRERELEASE="${{ steps.orca_version.outputs.is_prerelease }}"
-          
-          TAGS="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${VERSION}"
-          
-          # Add release-type specific tags
-          if [ "$RELEASE_TYPE" = "latest" ] || [ "$IS_PRERELEASE" = "false" ]; then
-            TAGS="${TAGS},${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
-          fi
-          
-          if [ "$RELEASE_TYPE" = "nightly" ]; then
-            TAGS="${TAGS},${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:nightly"
-          fi
-          
-          if [ "$RELEASE_TYPE" = "beta" ]; then
-            TAGS="${TAGS},${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:beta"
-          fi
-          
-          echo "tags=${TAGS}" >> $GITHUB_OUTPUT
-          echo "Generated tags: ${TAGS}"
+      - name: Push Docker image
+        if: github.event_name != 'pull_request'
+        env:
+          TAGS: ${{ steps.orca.outputs.tags }}
+        run: tr ',' '\n' <<< "$TAGS" | xargs -n 1 docker push
 
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.tags.outputs.tags }}
-          build-args: |
-            BUILD_DATE=${{ github.event.repository.updated_at }}
-            VERSION=${{ steps.orca_version.outputs.version }}
-            ORCASLICER_VERSION=${{ steps.orca_version.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          platforms: linux/amd64
-
+      # The scheduled check builds a version only while this release is missing
       - name: Create GitHub Release
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.release_type != ''
-        uses: softprops/action-gh-release@v1
+        if: github.event_name != 'pull_request' && steps.orca.outputs.release_type == 'latest'
+        uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ steps.orca_version.outputs.version }}
-          name: OrcaSlicer ${{ steps.orca_version.outputs.version }}
+          tag_name: ${{ steps.orca.outputs.version }}
+          name: OrcaSlicer ${{ steps.orca.outputs.version }}
           body: |
-            ## Docker Image for OrcaSlicer ${{ steps.orca_version.outputs.version }}
+            ## Docker Image for OrcaSlicer ${{ steps.orca.outputs.version }}
             
-            **Release Type:** ${{ steps.orca_version.outputs.release_type }}
+            **Release Type:** ${{ steps.orca.outputs.release_type }}
             
             ### Pull the image
             ```bash
-            docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.orca_version.outputs.version }}
+            docker pull ${{ env.IMAGE }}:${{ steps.orca.outputs.version }}
             ```
             
             ### Available Tags
-            - `${{ steps.orca_version.outputs.version }}` - This specific version
-            ${{ steps.orca_version.outputs.release_type == 'latest' && '- `latest` - Latest stable release' || '' }}
-            ${{ steps.orca_version.outputs.release_type == 'nightly' && '- `nightly` - Latest nightly build' || '' }}
-            ${{ steps.orca_version.outputs.release_type == 'beta' && '- `beta` - Latest beta release' || '' }}
+            - `${{ steps.orca.outputs.version }}` - This specific version
+            - `latest` - Latest stable release
             
             ### OrcaSlicer Release Notes
-            See [OrcaSlicer ${{ steps.orca_version.outputs.version }}](https://github.com/OrcaSlicer/OrcaSlicer/releases/tag/${{ steps.orca_version.outputs.version }}) for details.
-            
-            ### Fork Enhancements
-            - Intel iGPU optimizations (VA-API, Mesa iris driver)
-            - Stability watchdog for automatic hang recovery
-            - Memory management improvements
+            See [OrcaSlicer ${{ steps.orca.outputs.version }}](https://github.com/OrcaSlicer/OrcaSlicer/releases/tag/${{ steps.orca.outputs.version }}) for details.
           draft: false
-          prerelease: ${{ steps.orca_version.outputs.is_prerelease == 'true' }}
+          prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Summary
+        env:
+          VERSION: ${{ steps.orca.outputs.version }}
+          RELEASE_TYPE: ${{ steps.orca.outputs.release_type }}
+          TAGS: ${{ steps.orca.outputs.tags }}
         run: |
-          echo "## Build Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Property | Value |" >> $GITHUB_STEP_SUMMARY
-          echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
-          echo "| **OrcaSlicer Version** | ${{ steps.orca_version.outputs.version }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Release Type** | ${{ steps.orca_version.outputs.release_type }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Pre-release** | ${{ steps.orca_version.outputs.is_prerelease }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Image** | ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Tags** | ${{ steps.tags.outputs.tags }} |" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "## Build Summary"
+            echo "- **OrcaSlicer Version:** ${VERSION}"
+            echo "- **Release Type:** ${RELEASE_TYPE}"
+            echo "- **Tags:** ${TAGS//,/, }"
+          } >> "$GITHUB_STEP_SUMMARY"

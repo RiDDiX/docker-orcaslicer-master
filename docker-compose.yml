@@ -6,11 +6,14 @@ services:
       - PUID=1000
       - PGID=1000
       - TZ=Europe/Berlin
+      # Web login (user abc), set PASSWORD='...' in a .env file next to this file
+      - PASSWORD=${PASSWORD:?set PASSWORD in .env}
     volumes:
       - ./config:/config
     ports:
       - 3000:3000
       - 3001:3001
+    # Remove these two lines if the host has no /dev/dri (no GPU)
     devices:
       - /dev/dri:/dev/dri
     shm_size: 2gb
